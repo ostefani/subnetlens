@@ -64,13 +64,6 @@ var (
 					Foreground(colorFg)
 )
 
-// --- Host detail ---
-
-var (
-	detailTitleStyle = lipgloss.NewStyle().Bold(true).Foreground(colorCyanMuted).MarginTop(1).MarginBottom(1)
-	detailBodyStyle  = lipgloss.NewStyle().Foreground(colorFg).PaddingLeft(2)
-)
-
 // --- Host table ---
 
 var (
@@ -87,6 +80,16 @@ var (
 	tableDeviceStyle = lipgloss.NewStyle().Foreground(colorOrange).Padding(0, 1)
 )
 
+// --- Host detail ---
+
+var (
+	detailTitleStyle   = lipgloss.NewStyle().Bold(true).Foreground(colorCyan)
+	detailSectionStyle = lipgloss.NewStyle().Bold(true).Foreground(colorCyanMuted)
+	detailLabelStyle   = lipgloss.NewStyle().Foreground(colorDim)
+	detailValueStyle   = lipgloss.NewStyle().Foreground(colorFg)
+	detailHintStyle    = dimStyle.PaddingLeft(2)
+)
+
 // --- Sizing ---
 
 const (
@@ -98,8 +101,8 @@ const (
 	hostTableMinHeight  = 5
 	hostTableFrameLines = 4
 
-	detailMinHeight  = 4
-	detailFrameLines = 3
+	detailMinHeight  = 3
+	detailFrameLines = 1
 
 	ipColumnWidth       = 15
 	hostnameColumnWidth = 15

@@ -132,53 +132,14 @@ type livenessObservation struct {
 	expiresAt time.Time
 }
 
-// HostLiveness is a point-in-time, per-source liveness observation: weak
-// marks low-confidence evidence (e.g. ARP alone), strong (weak=false) marks
-// confirming evidence (e.g. a completed TCP handshake).
-type HostLiveness struct {
-	Source HostSource
-	Weak   bool
-}
-
-// LivenessBySource returns the unexpired per-source liveness observations
-// sorted by source name. It returns nil when nothing was observed.
-func (h *Host) LivenessBySource() []HostLiveness {
-	if h == nil {
-		return nil
-	}
-
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-
-	if len(h.livenessBySource) == 0 {
-		return nil
-	}
-
-	now := time.Now()
-	observations := make([]HostLiveness, 0, len(h.livenessBySource))
-	for source, observation := range h.livenessBySource {
-		if !observation.alive {
-			continue
-		}
-		if !observation.expiresAt.IsZero() && now.After(observation.expiresAt) {
-			continue
-		}
-		observations = append(observations, HostLiveness{Source: source, Weak: observation.weak})
-	}
-	if len(observations) == 0 {
-		return nil
-	}
-	slices.SortFunc(observations, func(a, b HostLiveness) int {
-		switch {
-		case a.Source < b.Source:
-			return -1
-		case a.Source > b.Source:
-			return 1
-		default:
-			return 0
-		}
-	})
-	return observations
+// LivenessEvidence is one stored per-source liveness signal: which discovery
+// source observed the host alive, whether the signal was weak, and when the
+// observation expires (zero means it does not expire).
+type LivenessEvidence struct {
+	Source    HostSource
+	Alive     bool
+	Weak      bool
+	ExpiresAt time.Time
 }
 
 type HostSnapshot struct {
@@ -196,6 +157,7 @@ type HostSnapshot struct {
 	Source        HostSource
 	Alive         bool
 	Weak          bool
+	Liveness      []LivenessEvidence
 
 	HostID             string
 	IdentityConfidence IdentityConfidence
@@ -267,6 +229,9 @@ func (h *Host) Snapshot() HostSnapshot {
 	}
 	if len(h.Ports) > 0 {
 		snapshot.Ports = append([]Port(nil), h.Ports...)
+	}
+	if len(h.livenessBySource) > 0 {
+		snapshot.Liveness = collectLivenessEvidence(h.livenessBySource, time.Now())
 	}
 	if len(h.identity.IdentityAliases) > 0 {
 		snapshot.IdentityAliases = append([]string(nil), h.identity.IdentityAliases...)
@@ -552,6 +517,53 @@ func (h *Host) IsWeak() bool {
 
 	_, weak := h.currentLivenessLocked(time.Now())
 	return weak
+}
+
+// LivenessEvidence returns the stored per-source liveness observations sorted
+// by source, skipping expired ones. It returns nil when the host carries no
+// observations (for example after SetAlive/SetWeak, which store aggregate
+// state only); callers must fall back to the aggregate Alive/Weak/Source.
+func (h *Host) LivenessEvidence() []LivenessEvidence {
+	if h == nil {
+		return nil
+	}
+
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	if len(h.livenessBySource) == 0 {
+		return nil
+	}
+	return collectLivenessEvidence(h.livenessBySource, time.Now())
+}
+
+func collectLivenessEvidence(observations map[HostSource]livenessObservation, now time.Time) []LivenessEvidence {
+	evidence := make([]LivenessEvidence, 0, len(observations))
+	for source, observation := range observations {
+		if !observation.expiresAt.IsZero() && now.After(observation.expiresAt) {
+			continue
+		}
+		evidence = append(evidence, LivenessEvidence{
+			Source:    source,
+			Alive:     observation.alive,
+			Weak:      observation.weak,
+			ExpiresAt: observation.expiresAt,
+		})
+	}
+	slices.SortFunc(evidence, func(a, b LivenessEvidence) int {
+		switch {
+		case a.Source < b.Source:
+			return -1
+		case a.Source > b.Source:
+			return 1
+		default:
+			return 0
+		}
+	})
+	if len(evidence) == 0 {
+		return nil
+	}
+	return evidence
 }
 
 func (h *Host) currentLivenessLocked(now time.Time) (bool, bool) {

@@ -573,6 +573,36 @@ func TestSetPortsDerivesOpenPorts(t *testing.T) {
 	}
 }
 
+func TestLivenessEvidenceSortedAndSkipsExpired(t *testing.T) {
+	var nilHost *Host
+	if evidence := nilHost.LivenessEvidence(); evidence != nil {
+		t.Fatalf("expected nil evidence for nil host, got %+v", evidence)
+	}
+
+	host := NewHost("192.168.1.20")
+	now := time.Now()
+	host.ObserveLiveness(true, true, HostSourceTCP, now, time.Time{})
+	host.ObserveLiveness(true, false, HostSourceARP, now, time.Time{})
+	host.ObserveLiveness(true, true, HostSourceMDNS, now, now.Add(-time.Second))
+
+	evidence := host.LivenessEvidence()
+	if len(evidence) != 2 {
+		t.Fatalf("expected 2 unexpired observations, got %+v", evidence)
+	}
+	if evidence[0].Source != HostSourceARP || evidence[1].Source != HostSourceTCP {
+		t.Fatalf("expected evidence sorted by source, got %+v", evidence)
+	}
+	if evidence[0].Weak {
+		t.Fatal("expected the ARP observation to be strong")
+	}
+	if !evidence[1].Weak {
+		t.Fatal("expected the TCP observation to be weak")
+	}
+	if got := host.Snapshot().Liveness; len(got) != 2 {
+		t.Fatalf("expected the snapshot to carry liveness evidence, got %+v", got)
+	}
+}
+
 func TestMACAndVendorLightRead(t *testing.T) {
 	var nilHost *Host
 	if mac, vendor := nilHost.MACAndVendor(); mac != "" || vendor != "" {

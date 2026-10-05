@@ -232,7 +232,9 @@ Keys: `ip`, `host`, `mac`, `vendor`, `os`, `device`, `service` (open-port servic
   subnetlens scan 192.168.1.0/24 --filter "printer,weak:false" --plain
 ```
 
-In the TUI, `--sort` and `--filter` set the starting state, and keys adjust it live: `s` cycles the sort order, `w` hides weak-liveness hosts, `o` hides hosts with no open ports, `c` clears all filters. Scrolling: ↑/↓ or `j`/`k`, PgUp/PgDn, Home/End; `q` quits. The status line under the table always shows the active sort, filters, and keys.
+In the TUI, `--sort` and `--filter` set the starting state, and keys adjust it live: `s` cycles the sort order, `w` hides weak-liveness hosts, `o` hides hosts with no open ports, `c` clears all filters. Move the cursor with ↑/↓ or `j`/`k`, PgUp/PgDn, Home/End; `q` quits. The status line under the table always shows the active sort, filters, and keys.
+
+Press `Enter` on a host for a fullscreen detail view — full hostname, MAC/vendor, per-port rows with banners and fingerprints, and per-source liveness evidence — where long mDNS names, FQDNs, and service lists are wrapped instead of truncated. `Esc` returns to the table, `n`/`p` steps to the next/previous host without leaving the detail view.
 
 ## Large scans
 

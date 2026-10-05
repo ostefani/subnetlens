@@ -4,6 +4,7 @@ package tui
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/lipgloss/table"
@@ -26,6 +27,7 @@ type tableRenderCache struct {
 	start    int
 	end      int
 	total    int
+	selected int
 	rendered string
 	dirty    bool
 }
@@ -45,20 +47,17 @@ func (m Model) View() string {
 	}
 
 	layout := m.viewLayout()
-	if m.detailOpen {
-		if host, index, total := m.detailHost(); host != nil {
-			sections := []string{layout.header, m.renderDetailSection(host, index, total, layout)}
-			if layout.summary != "" {
-				sections = append(sections, layout.summary)
-			}
-			return m.renderLayout(joinSections(sections...))
-		}
-	}
 
 	visibleHosts := m.visibleHosts()
 	sections := []string{layout.header}
 
-	if len(visibleHosts) > 0 {
+	if m.detailOpen {
+		if m.detailViewportRowsWithLayout(layout) > 0 {
+			sections = append(sections, m.renderDetailSection(layout))
+		} else {
+			sections = append(sections, noteStyle.Render("Terminal is too small to render the host detail. Expand the viewport to continue."))
+		}
+	} else if len(visibleHosts) > 0 {
 		viewport := m.hostTableViewportWithLayout(visibleHosts, layout)
 		if viewport.rows > 0 {
 			sections = append(sections, m.renderHostTableSection(visibleHosts, viewport))
@@ -150,6 +149,30 @@ func (m Model) hostTableViewportWithLayout(hosts []*models.Host, layout viewLayo
 	return tableViewport{width: m.contentWidth(), rows: rows, start: start, end: end}
 }
 
+// detailViewportRows reports how many detail content lines fit between the
+// header and the summary, reserving one line for the detail hint.
+func (m Model) detailViewportRows() int {
+	return m.detailViewportRowsWithLayout(m.viewLayout())
+}
+
+func (m Model) detailViewportRowsWithLayout(layout viewLayout) int {
+	availableHeight := m.windowHeight - layout.headerHeight - 1
+	if availableHeight < 0 {
+		availableHeight = 0
+	}
+
+	availableHeight--
+	if layout.summary != "" {
+		availableHeight -= layout.summaryHeight + 1
+	}
+
+	rows := availableHeight - detailFrameLines
+	if rows < 1 || availableHeight < detailMinHeight {
+		return 0
+	}
+	return rows
+}
+
 func (m *Model) invalidateTableCache() {
 	if m.tableCache == nil {
 		m.tableCache = &tableRenderCache{dirty: true}
@@ -198,9 +221,14 @@ func (m Model) renderHostTableSection(visibleHosts []*models.Host, viewport tabl
 		cache.width != viewport.width ||
 		cache.start != viewport.start ||
 		cache.end != viewport.end ||
-		cache.total != len(visibleHosts) {
+		cache.total != len(visibleHosts) ||
+		cache.selected != m.selected {
 		pageHosts := visibleHosts[viewport.start:viewport.end]
-		tableBlock := renderHostTable(pageHosts, viewport.width)
+		selectedRow := m.selected - viewport.start
+		if selectedRow < 0 || selectedRow >= len(pageHosts) {
+			selectedRow = -1
+		}
+		tableBlock := renderHostTable(pageHosts, viewport.width, selectedRow)
 		footnote := renderRandomizedMACFootnote(pageHosts)
 		status := renderHostTableStatus(len(visibleHosts), viewport.start, viewport.end)
 		listing := m.renderListingStatus(len(visibleHosts))
@@ -209,6 +237,7 @@ func (m Model) renderHostTableSection(visibleHosts []*models.Host, viewport tabl
 		cache.start = viewport.start
 		cache.end = viewport.end
 		cache.total = len(visibleHosts)
+		cache.selected = m.selected
 		cache.rendered = joinLines(tableBlock, footnote, status, listing)
 		cache.dirty = false
 	}
@@ -297,14 +326,16 @@ func renderWarnings(warnings []string) string {
 	return joinLines(lines...)
 }
 
-func renderHostTable(hosts []*models.Host, width int) string {
+func renderHostTable(hosts []*models.Host, width int, selectedRow int) string {
 	headers := []string{"IP ADDRESS", "HOSTNAME", "MAC", "VENDOR", "OS", "DEVICE", "OPEN PORTS"}
 
 	t := table.New().
 		Border(lipgloss.NormalBorder()).
 		BorderStyle(tableBorderStyle).
 		Headers(headers...).
-		StyleFunc(hostTableStyle).
+		StyleFunc(func(row, col int) lipgloss.Style {
+			return hostTableStyle(row, col, row == selectedRow)
+		}).
 		Wrap(false)
 
 	if width > 0 {
@@ -331,7 +362,7 @@ func renderHostTableStatus(total, start, end int) string {
 	}
 
 	return tableStatusStyle.Render(fmt.Sprintf(
-		"Showing hosts %d-%d of %d. Use ↑/↓, PgUp/PgDn, Home/End to scroll.",
+		"Showing hosts %d-%d of %d. Use ↑/↓, PgUp/PgDn, Home/End to move; Enter for details.",
 		start+1,
 		end,
 		total,
@@ -360,7 +391,7 @@ func (m Model) renderListingStatus(visibleTotal int) string {
 	if all := len(filterVisibleHosts(m.hosts, m.local)); visibleTotal != all {
 		parts = append(parts, fmt.Sprintf("%d/%d shown", visibleTotal, all))
 	}
-	parts = append(parts, "s sort · w weak · o ports · c clear")
+	parts = append(parts, "s sort · w weak · o ports · c clear · enter detail")
 	return tableStatusStyle.Render(strings.Join(parts, " · "))
 }
 
@@ -377,9 +408,277 @@ func renderRandomizedMACFootnote(hosts []*models.Host) string {
 	return ""
 }
 
+// --- Detail view ---
+
+func (m Model) renderDetailSection(layout viewLayout) string {
+	rows := m.detailViewportRowsWithLayout(layout)
+	snapshot := m.currentDetailSnapshot()
+	lines := detailLinesForSnapshot(snapshot, m.contentWidth())
+	start := clamp(m.detailOffset, 0, max(0, len(lines)-rows))
+	end := min(start+rows, len(lines))
+	return joinLines(
+		strings.Join(lines[start:end], "\n"),
+		m.renderDetailHint(snapshot, len(lines), start, end),
+	)
+}
+
+func (m Model) detailContentLines() []string {
+	return detailLinesForSnapshot(m.currentDetailSnapshot(), m.contentWidth())
+}
+
+func (m Model) renderDetailHint(snapshot models.HostSnapshot, total, start, end int) string {
+	position := ""
+	visible := m.visibleHosts()
+	for i, host := range visible {
+		if host != nil && host.IP() == snapshot.IP {
+			position = fmt.Sprintf("host %d/%d · ", i+1, len(visible))
+			break
+		}
+	}
+	scroll := ""
+	if total > end-start {
+		scroll = fmt.Sprintf("lines %d-%d of %d · ", start+1, end, total)
+	}
+	return detailHintStyle.Render(position + scroll + "esc back · ↑/↓ scroll · n/p host · q quit")
+}
+
+// detailLinesForSnapshot renders the fullscreen host detail. Values are shown
+// in full and wrapped — never truncated — since long mDNS names, FQDNs, and
+// service banners are unreadable in the fixed-width table columns. Every value
+// is re-sanitized at render time because banners and fingerprints arrive from
+// untrusted network peers.
+func detailLinesForSnapshot(snapshot models.HostSnapshot, width int) []string {
+	width = max(width, 1)
+	var lines []string
+
+	title := snapshot.IP
+	if hostname := textutil.SanitizeInline(snapshot.Hostname); hostname != "" && hostname != snapshot.IP {
+		title = hostname + " · " + snapshot.IP
+	}
+	for _, chunk := range wrapText(title, width) {
+		lines = append(lines, detailTitleStyle.Render(chunk))
+	}
+	lines = append(lines, dimStyle.Render(detailStatusSummary(snapshot)))
+	lines = append(lines, "")
+
+	lines = append(lines, detailSectionStyle.Render("Identity"))
+	lines = append(lines, renderWrappedField("Hostname: ", orDefault(textutil.SanitizeInline(snapshot.Hostname), "—"), width)...)
+	lines = append(lines, renderWrappedField("IP:       ", orDefault(snapshot.IP, "—"), width)...)
+	lines = append(lines, renderWrappedField("MAC:      ", detailMACValue(snapshot), width)...)
+	lines = append(lines, renderWrappedField("Vendor:   ", orDefault(textutil.SanitizeInline(displayVendor(snapshot)), "—"), width)...)
+	lines = append(lines, renderWrappedField("OS:       ", detailOSValue(snapshot), width)...)
+	lines = append(lines, renderWrappedField("Device:   ", orDefault(textutil.SanitizeInline(displayDevice(snapshot)), "—"), width)...)
+	lines = append(lines, "")
+
+	lines = append(lines, detailSectionStyle.Render("Liveness evidence"))
+	lines = append(lines, detailLivenessLines(snapshot, width)...)
+	lines = append(lines, "")
+
+	open := snapshot.OpenPorts()
+	lines = append(lines, detailSectionStyle.Render(fmt.Sprintf("Open ports (%d)", len(open))))
+	lines = append(lines, detailPortLines(snapshot, open, width)...)
+	lines = append(lines, "")
+
+	if snapshot.HostID != "" {
+		confidence := orDefault(string(snapshot.IdentityConfidence), "low")
+		lines = append(lines, renderWrappedField("Host ID: ", snapshot.HostID+" · "+confidence+" confidence", width)...)
+	}
+	if snapshot.RandomizedMAC {
+		lines = append(lines, footnoteStyle.Render("* For Randomized MAC vendor and device are undetectable."))
+	}
+	return lines
+}
+
+func detailStatusSummary(snapshot models.HostSnapshot) string {
+	var parts []string
+	if snapshot.Alive {
+		parts = append(parts, "alive")
+		if snapshot.Weak {
+			parts = append(parts, "weak signal")
+		} else {
+			parts = append(parts, "strong signal")
+		}
+	} else {
+		parts = append(parts, "not alive")
+	}
+	if snapshot.Source != "" {
+		parts = append(parts, "via "+string(snapshot.Source))
+	}
+	if snapshot.Latency > 0 {
+		parts = append(parts, snapshot.Latency.Round(time.Millisecond).String())
+	}
+	return strings.Join(parts, " · ")
+}
+
+func detailMACValue(snapshot models.HostSnapshot) string {
+	if snapshot.MAC == "" {
+		return "—"
+	}
+	if snapshot.RandomizedMAC {
+		return snapshot.MAC + " (randomized*)"
+	}
+	return snapshot.MAC
+}
+
+func detailOSValue(snapshot models.HostSnapshot) string {
+	if snapshot.OS == "" || snapshot.OS == "Unknown" {
+		return "Unknown"
+	}
+	return textutil.SanitizeInline(snapshot.OS)
+}
+
+func detailTimeValue(t time.Time) string {
+	if t.IsZero() {
+		return "—"
+	}
+	return t.Format("15:04:05")
+}
+
+func detailLivenessLines(snapshot models.HostSnapshot, width int) []string {
+	var lines []string
+	for _, evidence := range snapshot.Liveness {
+		strength := "strong"
+		if evidence.Weak {
+			strength = "weak"
+		}
+		line := fmt.Sprintf("  %s: %s", evidence.Source, strength)
+		if !evidence.ExpiresAt.IsZero() {
+			if remaining := time.Until(evidence.ExpiresAt).Round(time.Second); remaining > 0 {
+				line += fmt.Sprintf(" (expires in %s)", remaining)
+			} else {
+				line += " (expired)"
+			}
+		}
+		lines = append(lines, detailValueStyle.Render(line))
+	}
+	if len(lines) == 0 {
+		lines = append(lines, detailLabelStyle.Render("  No per-source observations recorded."))
+	}
+	lines = append(lines, renderWrappedField("Seen:     ", detailTimeValue(snapshot.SeenAt), width)...)
+	lines = append(lines, renderWrappedField("Updated:  ", detailTimeValue(snapshot.UpdatedAt), width)...)
+	return lines
+}
+
+func detailPortLines(snapshot models.HostSnapshot, open []models.Port, width int) []string {
+	if len(open) == 0 {
+		return []string{detailLabelStyle.Render("  No open ports detected.")}
+	}
+	var lines []string
+	for _, port := range open {
+		header := "  " + portStyle.Render(fmt.Sprintf("%d/%s", port.Number, port.Protocol))
+		service := textutil.SanitizeInline(port.Service)
+		if service == "" {
+			service = "unknown service"
+		}
+		lines = append(lines, header+"  "+detailValueStyle.Render(service))
+		if banner := textutil.SanitizeInline(port.Banner); banner != "" {
+			lines = append(lines, renderWrappedField("    banner: ", banner, width)...)
+		}
+		if greeting := textutil.SanitizeInline(port.Fingerprint.SSHGreeting); greeting != "" {
+			lines = append(lines, renderWrappedField("    ssh: ", greeting, width)...)
+		}
+		if server := textutil.SanitizeInline(port.Fingerprint.HTTPServer); server != "" {
+			lines = append(lines, renderWrappedField("    http: ", "Server: "+server, width)...)
+		}
+		if summary := textutil.SanitizeInline(port.Fingerprint.TLSSummary); summary != "" {
+			lines = append(lines, renderWrappedField("    tls: ", summary, width)...)
+		}
+	}
+	var closed, filtered int
+	for _, port := range snapshot.Ports {
+		switch port.State {
+		case models.PortClosed:
+			closed++
+		case models.PortFiltered:
+			filtered++
+		}
+	}
+	if closed+filtered > 0 {
+		var parts []string
+		if closed > 0 {
+			parts = append(parts, fmt.Sprintf("%d closed", closed))
+		}
+		if filtered > 0 {
+			parts = append(parts, fmt.Sprintf("%d filtered", filtered))
+		}
+		lines = append(lines, detailLabelStyle.Render("  (+"+strings.Join(parts, ", +")+" not shown)"))
+	}
+	return lines
+}
+
+// wrapText splits value into rune-counted chunks of at most avail width,
+// preferring word boundaries and hard-breaking words longer than a line so
+// spaceless mDNS names and banners wrap instead of overflowing.
+func wrapText(value string, avail int) []string {
+	if avail < 1 {
+		avail = 1
+	}
+	if value == "" {
+		return []string{""}
+	}
+	var chunks []string
+	var current strings.Builder
+	currentLen := 0
+	flush := func() {
+		if currentLen > 0 {
+			chunks = append(chunks, current.String())
+			current.Reset()
+			currentLen = 0
+		}
+	}
+	for _, word := range strings.Split(value, " ") {
+		runes := []rune(word)
+		if len(runes) > avail {
+			flush()
+			for len(runes) > avail {
+				chunks = append(chunks, string(runes[:avail]))
+				runes = runes[avail:]
+			}
+			current.WriteString(string(runes))
+			currentLen = len(runes)
+			continue
+		}
+		need := len(runes)
+		if currentLen > 0 {
+			need++
+		}
+		if currentLen+need > avail {
+			flush()
+		}
+		if currentLen > 0 {
+			current.WriteByte(' ')
+			currentLen++
+		}
+		current.WriteString(word)
+		currentLen += len(runes)
+	}
+	flush()
+	return chunks
+}
+
+// renderWrappedField renders a label/value pair wrapped to width, indenting
+// continuation lines under the value. Values are never truncated.
+func renderWrappedField(label, value string, width int) []string {
+	chunks := wrapText(value, max(width-runeWidth(label), 1))
+	indent := strings.Repeat(" ", runeWidth(label))
+	lines := make([]string, 0, len(chunks))
+	for i, chunk := range chunks {
+		if i == 0 {
+			lines = append(lines, detailLabelStyle.Render(label)+detailValueStyle.Render(chunk))
+		} else {
+			lines = append(lines, indent+detailValueStyle.Render(chunk))
+		}
+	}
+	return lines
+}
+
+func runeWidth(s string) int {
+	return len([]rune(s))
+}
+
 // --- Table cell helpers ---
 
-func hostTableStyle(row, col int) lipgloss.Style {
+func hostTableStyle(row, col int, selected bool) lipgloss.Style {
 	var base lipgloss.Style
 	switch {
 	case row == table.HeaderRow:
@@ -394,6 +693,10 @@ func hostTableStyle(row, col int) lipgloss.Style {
 		base = tableDeviceStyle
 	default:
 		base = tableCellStyle
+	}
+
+	if selected {
+		base = base.Background(colorGutter)
 	}
 
 	switch col {

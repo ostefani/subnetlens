@@ -54,9 +54,10 @@ type Model struct {
 	tableOffset  int
 	selected     int
 
-	detailOpen   bool
-	detailIP     string
-	detailOffset int
+	detailOpen     bool
+	detailIP       string
+	detailSnapshot models.HostSnapshot
+	detailOffset   int
 
 	sortOrder       string
 	hideWeak        bool
@@ -112,7 +113,29 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
 		if m.detailOpen {
-			return m.updateDetailKey(msg)
+			switch msg.String() {
+			case "q", "ctrl+c":
+				return m, tea.Quit
+			case "esc":
+				m.closeDetail()
+			case "up", "k":
+				m.scrollDetail(-1)
+			case "down", "j":
+				m.scrollDetail(1)
+			case "pgup", "b":
+				m.scrollDetail(-m.detailPageStep())
+			case "pgdown", " ":
+				m.scrollDetail(m.detailPageStep())
+			case "home", "g":
+				m.setDetailOffset(0)
+			case "end", "G":
+				m.setDetailOffset(m.maxDetailOffset())
+			case "n":
+				m.stepDetail(1)
+			case "p":
+				m.stepDetail(-1)
+			}
+			return m, nil
 		}
 		switch msg.String() {
 		case "q", "ctrl+c":
@@ -128,9 +151,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "pgdown", " ":
 			m.moveSelection(m.tablePageStep())
 		case "home", "g":
-			m.moveSelectionTo(0)
+			m.setSelection(0)
 		case "end", "G":
-			m.moveSelectionTo(len(m.visibleHosts()) - 1)
+			m.setSelection(len(m.visibleHosts()) - 1)
 		case "s":
 			m.sortOrder = scanner.NextSortOrder(m.sortOrder)
 			m.refreshListing()
@@ -153,7 +176,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.windowWidth = msg.Width
 		m.windowHeight = msg.Height
 		m.clampTableOffset()
-		m.ensureSelectedVisible()
+		m.ensureSelectionVisible()
+		m.clampDetailOffset()
 		m.invalidateTableCache()
 		return m, nil
 
@@ -180,6 +204,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.aliveCountOK = true
 		m.mergeHosts(msg.result.Hosts)
 		m.clampTableOffset()
+		m.clampDetailOffset()
 		switch {
 		case msg.finalTotal > 0:
 			m.total = msg.finalTotal
