@@ -279,3 +279,112 @@ func TestWrapTextWrapsWordsAndBreaksSpacelessNames(t *testing.T) {
 		t.Fatalf("expected the spaceless name to wrap, got %q", chunks)
 	}
 }
+
+func TestDetailRefreshExpiresEvidenceAfterScanCompletion(t *testing.T) {
+	host := models.NewHost("192.168.1.44")
+	now := time.Now()
+	host.ObserveLiveness(true, false, models.HostSourceMDNS, now, now.Add(750*time.Millisecond))
+	m := Model{hostIndex: make(map[string]int), windowWidth: 120, windowHeight: 32}
+	m.applyHostBatch([]*models.Host{host})
+	updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(Model)
+	if cmd == nil || !strings.Contains(ansi.Strip(m.View()), "mdns: strong") {
+		t.Fatal("opening detail must show evidence and schedule its refresh")
+	}
+	updated, _ = m.Update(scanDoneMsg{result: &models.ScanResult{Hosts: []*models.Host{host}}})
+	m = updated.(Model)
+	m.detailOffset = 1000
+	// Execute the scheduled command: no host/progress messages arrive after this.
+	updated, next := m.Update(cmd())
+	m = updated.(Model)
+	if next == nil {
+		t.Fatal("detail refresh must continue after scan completion")
+	}
+	if m.detailOffset != m.maxDetailOffset() {
+		t.Fatal("refresh must clamp scrolling after evidence expires")
+	}
+	m.setDetailOffset(0)
+	view := ansi.Strip(m.View())
+	if !strings.Contains(view, "not alive") || strings.Contains(view, "mdns: strong") {
+		t.Fatalf("expected expired evidence and aggregate status to refresh, got:\n%s", view)
+	}
+}
+
+func TestDetailRefreshStopsOnCloseAndReusesPendingTimer(t *testing.T) {
+	m := openDetailTestModel(t, models.NewHost("192.168.1.44"))
+	m = pressSpecial(t, m, tea.KeyEsc)
+	updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(Model)
+	if cmd != nil {
+		t.Fatal("reopening before the pending refresh must not create a second timer")
+	}
+	updated, cmd = m.Update(detailRefreshMsg{})
+	m = updated.(Model)
+	if cmd == nil {
+		t.Fatal("pending refresh must continue for the reopened detail")
+	}
+	m = pressSpecial(t, m, tea.KeyEsc)
+	updated, cmd = m.Update(detailRefreshMsg{})
+	m = updated.(Model)
+	if cmd != nil || m.detailRefreshPending {
+		t.Fatal("refresh must stop when detail is closed")
+	}
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatal("opening detail after the timer stops must restart refreshes")
+	}
+	_, cmd = (Model{}).Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd != nil {
+		t.Fatal("opening an empty listing must not schedule refreshes")
+	}
+}
+
+func TestDetailWrapsAllRowsBeforePagination(t *testing.T) {
+	service := strings.Repeat("service", 20) + "TAILMARKER"
+	host := detailTestHost()
+	host.SetHostname(strings.Repeat("打印机", 10))
+	host.SetPorts([]models.Port{{Number: 443, Protocol: "tcp", State: models.PortOpen, Service: service}})
+	host.ObserveLiveness(true, false, models.HostSourceMDNS, time.Now(), time.Now().Add(90*time.Second))
+	snapshot := host.Snapshot()
+	snapshot.RandomizedMAC = true
+	for _, width := range []int{8, 20, 40} {
+		lines := detailLinesForSnapshot(snapshot, width)
+		for _, line := range lines {
+			if got := ansi.StringWidth(line); got > width {
+				t.Fatalf("row occupies %d cells at width %d: %q", got, width, line)
+			}
+		}
+		if !strings.Contains(ansi.Strip(strings.Join(lines, "")), service) {
+			t.Fatalf("service must remain complete at width %d", width)
+		}
+	}
+	m := openDetailTestModel(t, host)
+	m.windowWidth, m.windowHeight = 42, 200
+	if !strings.Contains(ansi.Strip(m.View()), "TAILMARKER") {
+		t.Fatal("service suffix must remain visible in the rendered detail")
+	}
+}
+
+func TestDetailShowsClosedFilteredCountsWithoutOpenPorts(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		ports []models.Port
+		want  string
+	}{
+		{"closed", []models.Port{{Number: 22, State: models.PortClosed}}, "+1 closed not shown"},
+		{"filtered", []models.Port{{Number: 443, State: models.PortFiltered}}, "+1 filtered not shown"},
+		{"mixed", []models.Port{{Number: 22, State: models.PortClosed}, {Number: 443, State: models.PortFiltered}}, "+1 closed, +1 filtered not shown"},
+		{"unscanned", nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snapshot := models.HostSnapshot{Ports: tc.ports}
+			view := ansi.Strip(strings.Join(detailLinesForSnapshot(snapshot, 80), "\n"))
+			if !strings.Contains(view, "No open ports detected.") || !strings.Contains(view, tc.want) {
+				t.Fatalf("expected no-open-ports message and %q, got:\n%s", tc.want, view)
+			}
+			if tc.want == "" && strings.Contains(view, "not shown") {
+				t.Fatal("unscanned host must not show a hidden-port summary")
+			}
+		})
+	}
+}

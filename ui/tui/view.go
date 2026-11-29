@@ -486,7 +486,13 @@ func detailLinesForSnapshot(snapshot models.HostSnapshot, width int) []string {
 	if snapshot.RandomizedMAC {
 		lines = append(lines, footnoteStyle.Render("* For Randomized MAC vendor and device are undetectable."))
 	}
-	return lines
+	// Wrap every rendered row before pagination, including styled port headers,
+	// status, evidence, section headings, and footnotes.
+	var wrapped []string
+	for _, line := range lines {
+		wrapped = append(wrapped, wrapText(line, width)...)
+	}
+	return wrapped
 }
 
 func detailStatusSummary(snapshot models.HostSnapshot) string {
@@ -560,10 +566,10 @@ func detailLivenessLines(snapshot models.HostSnapshot, width int) []string {
 }
 
 func detailPortLines(snapshot models.HostSnapshot, open []models.Port, width int) []string {
-	if len(open) == 0 {
-		return []string{detailLabelStyle.Render("  No open ports detected.")}
-	}
 	var lines []string
+	if len(open) == 0 {
+		lines = append(lines, detailLabelStyle.Render("  No open ports detected."))
+	}
 	for _, port := range open {
 		header := "  " + portStyle.Render(fmt.Sprintf("%d/%s", port.Number, port.Protocol))
 		service := textutil.SanitizeInline(port.Service)
@@ -606,61 +612,21 @@ func detailPortLines(snapshot models.HostSnapshot, open []models.Port, width int
 	return lines
 }
 
-// wrapText splits value into rune-counted chunks of at most avail width,
-// preferring word boundaries and hard-breaking words longer than a line so
-// spaceless mDNS names and banners wrap instead of overflowing.
+// wrapText wraps by terminal cell width, preserving ANSI styles and grapheme
+// clusters while breaking words that are too long for a line.
 func wrapText(value string, avail int) []string {
-	if avail < 1 {
-		avail = 1
-	}
-	if value == "" {
-		return []string{""}
-	}
-	var chunks []string
-	var current strings.Builder
-	currentLen := 0
-	flush := func() {
-		if currentLen > 0 {
-			chunks = append(chunks, current.String())
-			current.Reset()
-			currentLen = 0
-		}
-	}
-	for _, word := range strings.Split(value, " ") {
-		runes := []rune(word)
-		if len(runes) > avail {
-			flush()
-			for len(runes) > avail {
-				chunks = append(chunks, string(runes[:avail]))
-				runes = runes[avail:]
-			}
-			current.WriteString(string(runes))
-			currentLen = len(runes)
-			continue
-		}
-		need := len(runes)
-		if currentLen > 0 {
-			need++
-		}
-		if currentLen+need > avail {
-			flush()
-		}
-		if currentLen > 0 {
-			current.WriteByte(' ')
-			currentLen++
-		}
-		current.WriteString(word)
-		currentLen += len(runes)
-	}
-	flush()
-	return chunks
+	return strings.Split(ansi.Wrap(value, max(avail, 1), ""), "\n")
 }
 
 // renderWrappedField renders a label/value pair wrapped to width, indenting
 // continuation lines under the value. Values are never truncated.
 func renderWrappedField(label, value string, width int) []string {
-	chunks := wrapText(value, max(width-runeWidth(label), 1))
-	indent := strings.Repeat(" ", runeWidth(label))
+	labelWidth := ansi.StringWidth(label)
+	if labelWidth >= width {
+		return wrapText(detailLabelStyle.Render(label)+detailValueStyle.Render(value), width)
+	}
+	chunks := wrapText(value, width-labelWidth)
+	indent := strings.Repeat(" ", labelWidth)
 	lines := make([]string, 0, len(chunks))
 	for i, chunk := range chunks {
 		if i == 0 {
@@ -670,10 +636,6 @@ func renderWrappedField(label, value string, width int) []string {
 		}
 	}
 	return lines
-}
-
-func runeWidth(s string) int {
-	return len([]rune(s))
 }
 
 // --- Table cell helpers ---

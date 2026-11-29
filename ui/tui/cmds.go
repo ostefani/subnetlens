@@ -4,11 +4,16 @@ package tui
 import (
 	"context"
 	"sync/atomic"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/ostefani/subnetlens/models"
 	"github.com/ostefani/subnetlens/scanner"
 )
+
+func refreshDetailCmd() tea.Cmd {
+	return tea.Tick(time.Second, func(time.Time) tea.Msg { return detailRefreshMsg{} })
+}
 
 func runScanCmd(opts models.ScanOptions, socketBudget int, hostCh chan *models.Host, progCh chan [2]int, issueCh chan models.ScanIssue) tea.Cmd {
 	return func() tea.Msg {

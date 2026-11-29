@@ -22,6 +22,7 @@ const (
 type hostsFoundMsg struct{ hosts []*models.Host }
 type progressMsg struct{ done, total int }
 type issueMsg struct{ issue models.ScanIssue }
+type detailRefreshMsg struct{}
 type scanDoneMsg struct {
 	result     *models.ScanResult
 	finalDone  int
@@ -54,10 +55,11 @@ type Model struct {
 	tableOffset  int
 	selected     int
 
-	detailOpen     bool
-	detailIP       string
-	detailSnapshot models.HostSnapshot
-	detailOffset   int
+	detailOpen           bool
+	detailIP             string
+	detailSnapshot       models.HostSnapshot
+	detailOffset         int
+	detailRefreshPending bool
 
 	sortOrder       string
 	hideWeak        bool
@@ -142,6 +144,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 		case "enter":
 			m.openDetail()
+			if m.detailOpen && !m.detailRefreshPending {
+				m.detailRefreshPending = true
+				return m, refreshDetailCmd()
+			}
 		case "up", "k":
 			m.moveSelection(-1)
 		case "down", "j":
@@ -171,6 +177,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.refreshListing()
 		}
 		return m, nil
+
+	case detailRefreshMsg:
+		if !m.detailOpen {
+			m.detailRefreshPending = false
+			return m, nil
+		}
+		// Expiry can remove evidence rows even after scanning has finished.
+		m.clampDetailOffset()
+		return m, refreshDetailCmd()
 
 	case tea.WindowSizeMsg:
 		m.windowWidth = msg.Width
