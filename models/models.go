@@ -132,6 +132,10 @@ type livenessObservation struct {
 	expiresAt time.Time
 }
 
+func (o livenessObservation) expiredAt(now time.Time) bool {
+	return !o.expiresAt.IsZero() && !now.Before(o.expiresAt)
+}
+
 // LivenessEvidence is one stored per-source liveness signal: which discovery
 // source observed the host alive, whether the signal was weak, and when the
 // observation expires (zero means it does not expire).
@@ -200,6 +204,13 @@ func (h *Host) MACAndVendor() (mac, vendor string) {
 }
 
 func (h *Host) Snapshot() HostSnapshot {
+	return h.SnapshotAt(time.Now())
+}
+
+// SnapshotAt reads the current host state, evaluating liveness at now so a
+// caller can use the same instant for expiry checks and countdown rendering.
+// It does not reconstruct historical host state.
+func (h *Host) SnapshotAt(now time.Time) HostSnapshot {
 	if h == nil {
 		return HostSnapshot{}
 	}
@@ -207,7 +218,7 @@ func (h *Host) Snapshot() HostSnapshot {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 
-	alive, weak := h.currentLivenessLocked(time.Now())
+	alive, weak := h.currentLivenessLocked(now)
 
 	snapshot := HostSnapshot{
 		IP:                 h.ip,
@@ -231,7 +242,7 @@ func (h *Host) Snapshot() HostSnapshot {
 		snapshot.Ports = append([]Port(nil), h.Ports...)
 	}
 	if len(h.livenessBySource) > 0 {
-		snapshot.Liveness = collectLivenessEvidence(h.livenessBySource, time.Now())
+		snapshot.Liveness = collectLivenessEvidence(h.livenessBySource, now)
 	}
 	if len(h.identity.IdentityAliases) > 0 {
 		snapshot.IdentityAliases = append([]string(nil), h.identity.IdentityAliases...)
@@ -540,7 +551,7 @@ func (h *Host) LivenessEvidence() []LivenessEvidence {
 func collectLivenessEvidence(observations map[HostSource]livenessObservation, now time.Time) []LivenessEvidence {
 	evidence := make([]LivenessEvidence, 0, len(observations))
 	for source, observation := range observations {
-		if !observation.expiresAt.IsZero() && now.After(observation.expiresAt) {
+		if observation.expiredAt(now) {
 			continue
 		}
 		evidence = append(evidence, LivenessEvidence{
@@ -574,7 +585,7 @@ func (h *Host) currentLivenessLocked(now time.Time) (bool, bool) {
 	alive := false
 	weak := false
 	for _, observation := range h.livenessBySource {
-		if !observation.expiresAt.IsZero() && now.After(observation.expiresAt) {
+		if observation.expiredAt(now) {
 			continue
 		}
 		if !observation.alive {
@@ -631,7 +642,7 @@ func (h *Host) pruneExpiredLivenessLocked(now time.Time) {
 		return
 	}
 	for source, observation := range h.livenessBySource {
-		if observation.expiresAt.IsZero() || !now.After(observation.expiresAt) {
+		if !observation.expiredAt(now) {
 			continue
 		}
 		delete(h.livenessBySource, source)

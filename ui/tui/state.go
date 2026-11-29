@@ -2,6 +2,8 @@
 package tui
 
 import (
+	"time"
+
 	"github.com/ostefani/subnetlens/models"
 	"github.com/ostefani/subnetlens/scanner"
 	"github.com/ostefani/subnetlens/scanner/discovery"
@@ -263,13 +265,13 @@ func (m *Model) closeDetail() {
 }
 
 // currentDetailSnapshot resolves the live host behind the detail view by IP.
-// Hosts are never removed from m.hosts, so the stored snapshot is only a
+// It reads the live host on every render; the stored snapshot is only a
 // fallback for states where the lookup cannot succeed.
-func (m Model) currentDetailSnapshot() models.HostSnapshot {
+func (m Model) currentDetailSnapshot(now time.Time) models.HostSnapshot {
 	if m.detailIP != "" {
 		if idx, ok := m.hostIndex[m.detailIP]; ok && idx >= 0 && idx < len(m.hosts) {
 			if host := m.hosts[idx]; host != nil {
-				return host.Snapshot()
+				return host.SnapshotAt(now)
 			}
 		}
 	}

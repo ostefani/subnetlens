@@ -183,7 +183,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.detailRefreshPending = false
 			return m, nil
 		}
-		// View re-reads the live host on every render; no snapshot is cached here.
 		// Expiry can remove evidence rows even after scanning has finished.
 		m.clampDetailOffset()
 		return m, refreshDetailCmd()

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/lipgloss/table"
@@ -316,7 +318,7 @@ func renderWarnings(warnings []string) string {
 
 	lines := make([]string, 0, len(warnings))
 	for _, warning := range warnings {
-		warning = strings.TrimSpace(warning)
+		warning = textutil.SanitizeInline(warning)
 		if warning == "" {
 			continue
 		}
@@ -412,8 +414,9 @@ func renderRandomizedMACFootnote(hosts []*models.Host) string {
 
 func (m Model) renderDetailSection(layout viewLayout) string {
 	rows := m.detailViewportRowsWithLayout(layout)
-	snapshot := m.currentDetailSnapshot()
-	lines := detailLinesForSnapshot(snapshot, m.contentWidth())
+	now := time.Now()
+	snapshot := m.currentDetailSnapshot(now)
+	lines := detailLinesForSnapshot(snapshot, m.contentWidth(), now)
 	start := clamp(m.detailOffset, 0, max(0, len(lines)-rows))
 	end := min(start+rows, len(lines))
 	return joinLines(
@@ -423,7 +426,8 @@ func (m Model) renderDetailSection(layout viewLayout) string {
 }
 
 func (m Model) detailContentLines() []string {
-	return detailLinesForSnapshot(m.currentDetailSnapshot(), m.contentWidth())
+	now := time.Now()
+	return detailLinesForSnapshot(m.currentDetailSnapshot(now), m.contentWidth(), now)
 }
 
 func (m Model) renderDetailHint(snapshot models.HostSnapshot, total, start, end int) string {
@@ -447,7 +451,7 @@ func (m Model) renderDetailHint(snapshot models.HostSnapshot, total, start, end 
 // service banners are unreadable in the fixed-width table columns. Every value
 // is re-sanitized at render time because banners and fingerprints arrive from
 // untrusted network peers.
-func detailLinesForSnapshot(snapshot models.HostSnapshot, width int) []string {
+func detailLinesForSnapshot(snapshot models.HostSnapshot, width int, now time.Time) []string {
 	width = max(width, 1)
 	var lines []string
 
@@ -469,7 +473,7 @@ func detailLinesForSnapshot(snapshot models.HostSnapshot, width int) []string {
 	lines = append(lines, "")
 
 	lines = append(lines, renderWrappedText("Liveness evidence", width, detailSectionStyle)...)
-	lines = append(lines, detailLivenessLines(snapshot, width)...)
+	lines = append(lines, detailLivenessLines(snapshot, width, now)...)
 	lines = append(lines, "")
 
 	open := snapshot.OpenPorts()
@@ -482,7 +486,7 @@ func detailLinesForSnapshot(snapshot models.HostSnapshot, width int) []string {
 		lines = append(lines, renderWrappedField("Host ID: ", snapshot.HostID+" · "+confidence+" confidence", width)...)
 	}
 	if snapshot.RandomizedMAC {
-		lines = append(lines, renderWrappedText("* For Randomized MAC vendor and device are undetectable.", width-footnoteStyle.GetHorizontalFrameSize(), footnoteStyle)...)
+		lines = append(lines, renderWrappedText("* For Randomized MAC vendor and device are undetectable.", width, footnoteStyle)...)
 	}
 	return lines
 }
@@ -499,10 +503,10 @@ func detailStatusSummary(snapshot models.HostSnapshot) string {
 	} else {
 		parts = append(parts, "no recent liveness evidence")
 	}
-	if snapshot.Source != "" {
+	if snapshot.Alive && snapshot.Source != "" {
 		parts = append(parts, "via "+string(snapshot.Source))
 	}
-	if snapshot.Latency > 0 {
+	if snapshot.Alive && snapshot.Latency > 0 {
 		parts = append(parts, snapshot.Latency.Round(time.Millisecond).String())
 	}
 	return strings.Join(parts, " · ")
@@ -532,7 +536,7 @@ func detailTimeValue(t time.Time) string {
 	return t.Format("15:04:05")
 }
 
-func detailLivenessLines(snapshot models.HostSnapshot, width int) []string {
+func detailLivenessLines(snapshot models.HostSnapshot, width int, now time.Time) []string {
 	var lines []string
 	for _, evidence := range snapshot.Liveness {
 		strength := "strong"
@@ -541,8 +545,10 @@ func detailLivenessLines(snapshot models.HostSnapshot, width int) []string {
 		}
 		line := fmt.Sprintf("%s: %s", evidence.Source, strength)
 		if !evidence.ExpiresAt.IsZero() {
-			if remaining := time.Until(evidence.ExpiresAt).Round(time.Second); remaining > 0 {
-				line += fmt.Sprintf(" (expires in %s)", remaining)
+			if remaining := evidence.ExpiresAt.Sub(now); remaining > 0 {
+				// Round up so valid evidence never says expired before its deadline.
+				seconds := (remaining + time.Second - 1) / time.Second
+				line += fmt.Sprintf(" (expires in %s)", seconds*time.Second)
 			} else {
 				line += " (expired)"
 			}
@@ -550,7 +556,7 @@ func detailLivenessLines(snapshot models.HostSnapshot, width int) []string {
 		lines = append(lines, renderWrappedField("  ", line, width)...)
 	}
 	if len(lines) == 0 {
-		lines = append(lines, renderWrappedText("  No unexpired per-source observations.", width, detailLabelStyle)...)
+		lines = append(lines, renderWrappedFieldWithStyles("  ", "No unexpired per-source observations.", width, detailLabelStyle, detailLabelStyle)...)
 	}
 	lines = append(lines, renderWrappedField("Seen:     ", detailTimeValue(snapshot.SeenAt), width)...)
 	lines = append(lines, renderWrappedField("Updated:  ", detailTimeValue(snapshot.UpdatedAt), width)...)
@@ -560,14 +566,14 @@ func detailLivenessLines(snapshot models.HostSnapshot, width int) []string {
 func detailPortLines(snapshot models.HostSnapshot, open []models.Port, width int) []string {
 	var lines []string
 	if len(open) == 0 {
-		message := "  No open ports detected."
+		message := "No open ports detected."
 		if len(snapshot.Ports) == 0 {
-			message = "  No port results available."
+			message = "No port results available."
 		}
-		lines = append(lines, renderWrappedText(message, width, detailLabelStyle)...)
+		lines = append(lines, renderWrappedFieldWithStyles("  ", message, width, detailLabelStyle, detailLabelStyle)...)
 	}
 	for _, port := range open {
-		header := fmt.Sprintf("  %d/%s  ", port.Number, port.Protocol)
+		header := fmt.Sprintf("  %d/%s  ", port.Number, textutil.SanitizeInline(port.Protocol))
 		service := textutil.SanitizeInline(port.Service)
 		if service == "" {
 			service = "unknown service"
@@ -603,57 +609,92 @@ func detailPortLines(snapshot models.HostSnapshot, open []models.Port, width int
 		if filtered > 0 {
 			parts = append(parts, fmt.Sprintf("%d filtered", filtered))
 		}
-		lines = append(lines, renderWrappedText("  (+"+strings.Join(parts, ", +")+" not shown)", width, detailLabelStyle)...)
+		lines = append(lines, renderWrappedFieldWithStyles("  ", "(+"+strings.Join(parts, ", +")+" not shown)", width, detailLabelStyle, detailLabelStyle)...)
 	}
 	return lines
 }
 
-// wrapText wraps plain text by terminal cell width without splitting grapheme
-// clusters. Hyphens are breakpoints. A grapheme wider than avail (e.g. CJK at
-// width 1) cannot fit and is preserved intact rather than split or discarded.
+// wrapText measures each intact grapheme with ansi.StringWidth, matching
+// Lipgloss's cell-width accounting. Hyphens after letters/digits are breakpoints;
+// leading signs/flags stay with their token when it fits. A grapheme wider than
+// avail (e.g. CJK at width 1) is preserved intact rather than split or discarded.
 func wrapText(value string, avail int) []string {
 	avail = max(avail, 1)
 	var lines []string
 	var line strings.Builder
 	lineWidth := 0
+	hasContent := false
 	flush := func() {
-		if line.Len() > 0 {
+		if hasContent {
 			lines = append(lines, line.String())
-			line.Reset()
-			lineWidth = 0
 		}
+		line.Reset()
+		lineWidth = 0
+		hasContent = false
 	}
 	// Prefer spaces and hyphens as boundaries. For longer segments, read
-	// whole graphemes: x/ansi v0.11.6 Wrap can split ASCII combining sequences.
+	// whole graphemes: x/ansi Wrap in v0.11.6 and v0.12.0 splits combining sequences.
+	// TODO(upstream): revisit when Wrap("e\u0301e\u0301", 1, "") preserves
+	// graphemes (broken in v0.11.6 and v0.12.0) and the reader/StringWidth
+	// mismatch for "0\uaa30" (1 vs 2, observed in v0.11.6) is fixed.
+	// pendingSpace contains only ASCII spaces, so byte length equals cell width.
 	pendingSpace := ""
-	for _, word := range strings.SplitAfter(value, " ") {
-		for _, segment := range strings.SplitAfter(word, "-") {
-			text := strings.TrimRight(segment, " ")
-			space := segment[len(text):]
-			if text == "" {
-				pendingSpace += space
-				continue
-			}
-			if lineWidth > 0 && lineWidth+len(pendingSpace)+ansi.StringWidth(text) > avail {
-				flush()
-				pendingSpace = ""
-			}
-			if lineWidth == 0 && len(pendingSpace) >= avail {
-				pendingSpace = ""
-			}
-			line.WriteString(pendingSpace)
-			lineWidth += len(pendingSpace)
-			for text != "" {
-				cluster, width := ansi.FirstGraphemeCluster(text, ansi.GraphemeWidth)
-				if lineWidth > 0 && lineWidth+width > avail {
-					flush()
+	for value != "" {
+		// Locate breakpoints between graphemes, never between a hyphen/space
+		// and its combining mark.
+		end := 0
+		previousIsWord := false
+		for end < len(value) {
+			cluster, _ := ansi.FirstGraphemeCluster(value[end:], ansi.GraphemeWidth)
+			end += len(cluster)
+			if cluster == " " || (cluster == "-" && previousIsWord) {
+				if cluster == "-" {
+					// Keep an internal hyphen run together when selecting a
+					// word boundary; oversized segments still hard-wrap.
+					for end < len(value) {
+						next, _ := ansi.FirstGraphemeCluster(value[end:], ansi.GraphemeWidth)
+						if next != "-" {
+							break
+						}
+						end += len(next)
+					}
 				}
-				line.WriteString(cluster)
-				lineWidth += width
-				text = text[len(cluster):]
+				break
 			}
-			pendingSpace = space
+			r, _ := utf8.DecodeRuneInString(cluster)
+			previousIsWord = unicode.IsLetter(r) || unicode.IsDigit(r)
 		}
+		segment := value[:end]
+		value = value[end:]
+		text := strings.TrimRight(segment, " ")
+		space := segment[len(text):]
+		if text == "" {
+			pendingSpace += space
+			continue
+		}
+		if hasContent && lineWidth+len(pendingSpace)+ansi.StringWidth(text) > avail {
+			flush()
+			pendingSpace = ""
+		}
+		if lineWidth == 0 && len(pendingSpace) >= avail {
+			pendingSpace = ""
+		}
+		line.WriteString(pendingSpace)
+		lineWidth += len(pendingSpace)
+		for text != "" {
+			cluster, _ := ansi.FirstGraphemeCluster(text, ansi.GraphemeWidth)
+			// Match Lipgloss's width accounting. Spacing marks on ASCII bases
+			// can measure differently through the grapheme reader's width.
+			width := ansi.StringWidth(cluster)
+			if lineWidth > 0 && lineWidth+width > avail {
+				flush()
+			}
+			line.WriteString(cluster)
+			lineWidth += width
+			hasContent = true
+			text = text[len(cluster):]
+		}
+		pendingSpace = space
 	}
 	flush()
 	if len(lines) == 0 {
@@ -663,9 +704,10 @@ func wrapText(value string, avail int) []string {
 }
 
 // renderWrappedText styles each physical row separately so scrolling into a
-// continuation row cannot lose its style or omit a reset.
+// continuation row cannot lose its style or omit a reset. Styles must have no
+// vertical frame; detail style invariants are pinned by tests.
 func renderWrappedText(value string, width int, style lipgloss.Style) []string {
-	chunks := wrapText(value, width)
+	chunks := wrapText(textutil.SanitizeInline(value), width-style.GetHorizontalFrameSize())
 	for i, chunk := range chunks {
 		chunks[i] = style.Render(chunk)
 	}
@@ -678,9 +720,14 @@ func renderWrappedField(label, value string, width int) []string {
 	return renderWrappedFieldWithStyles(label, value, width, detailLabelStyle, detailValueStyle)
 }
 
+// Field styles must be frameless so widths and one-row pagination stay exact.
 func renderWrappedFieldWithStyles(label, value string, width int, labelStyle, valueStyle lipgloss.Style) []string {
+	value = textutil.SanitizeInline(value)
 	labelWidth := ansi.StringWidth(label)
 	if labelWidth >= width {
+		if strings.TrimSpace(label) == "" {
+			return renderWrappedText(value, width, valueStyle)
+		}
 		lines := renderWrappedText(label, width, labelStyle)
 		return append(lines, renderWrappedText(value, width, valueStyle)...)
 	}
@@ -740,12 +787,12 @@ func hostTableStyle(row, col int, selected bool) lipgloss.Style {
 
 func hostTableRow(snapshot models.HostSnapshot) []string {
 	return []string{
-		truncateCell(snapshot.IP, ipColumnWidth-2),
-		truncateCell(snapshot.Hostname, hostnameColumnWidth-2),
-		orDefault(snapshot.MAC, "—"),
-		truncateCell(displayVendor(snapshot), vendorColumnWidth-2),
-		hostOSLabel(snapshot.OS),
-		truncateCell(displayDevice(snapshot), deviceColumnWidth-2),
+		truncateCell(textutil.SanitizeInline(snapshot.IP), ipColumnWidth-2),
+		truncateCell(textutil.SanitizeInline(snapshot.Hostname), hostnameColumnWidth-2),
+		orDefault(textutil.SanitizeInline(snapshot.MAC), "—"),
+		truncateCell(textutil.SanitizeInline(displayVendor(snapshot)), vendorColumnWidth-2),
+		hostOSLabel(textutil.SanitizeInline(snapshot.OS)),
+		truncateCell(textutil.SanitizeInline(displayDevice(snapshot)), deviceColumnWidth-2),
 		formatPorts(snapshot.OpenPorts()),
 	}
 }
@@ -777,9 +824,9 @@ func formatPorts(ports []models.Port) string {
 	}
 	pStrings := make([]string, 0, len(ports))
 	for _, p := range ports {
-		label := fmt.Sprintf("%d/%s", p.Number, p.Protocol)
-		if p.Service != "" {
-			label += " " + p.Service
+		label := fmt.Sprintf("%d/%s", p.Number, textutil.SanitizeInline(p.Protocol))
+		if service := textutil.SanitizeInline(p.Service); service != "" {
+			label += " " + service
 		}
 		pStrings = append(pStrings, label)
 	}

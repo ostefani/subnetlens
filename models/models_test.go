@@ -617,3 +617,40 @@ func TestMACAndVendorLightRead(t *testing.T) {
 		t.Fatalf("expected MAC and vendor without full snapshot, got %q, %q", mac, vendor)
 	}
 }
+
+func TestSnapshotAtUsesOneExpiryInstant(t *testing.T) {
+	host := NewHost("192.168.1.20")
+	now := time.Now()
+	expiry := now.Add(time.Hour)
+	host.ObserveLiveness(true, false, HostSourceMDNS, now, expiry)
+	host.ObserveLiveness(true, true, HostSourceARP, now, time.Time{})
+	before := host.SnapshotAt(expiry.Add(-time.Nanosecond))
+	if !before.Alive || before.Weak || len(before.Liveness) != 2 {
+		t.Fatalf("expected both observations before expiry: %+v", before)
+	}
+	at := host.SnapshotAt(expiry)
+	if !at.Alive || !at.Weak || len(at.Liveness) != 1 || at.Liveness[0].Source != HostSourceARP {
+		t.Fatalf("aggregate and evidence disagree at expiry: %+v", at)
+	}
+	var nilHost *Host
+	if got := nilHost.SnapshotAt(now); got.IP != "" {
+		t.Fatalf("nil host snapshot: %+v", got)
+	}
+}
+
+func TestObserveLivenessReplacesSourceWithEarlierExpiry(t *testing.T) {
+	host := NewHost("192.168.1.20")
+	now := time.Now()
+	later := now.Add(2 * time.Hour)
+	earlier := now.Add(time.Hour)
+	host.ObserveLiveness(true, false, HostSourceMDNS, now, later)
+	host.ObserveLiveness(true, true, HostSourceMDNS, now, earlier)
+	got := host.SnapshotAt(now)
+	if len(got.Liveness) != 1 || !got.Liveness[0].ExpiresAt.Equal(earlier) || !got.Weak {
+		t.Fatalf("expected replacement observation, got %+v", got)
+	}
+	expired := host.SnapshotAt(earlier)
+	if expired.Alive || len(expired.Liveness) != 0 {
+		t.Fatalf("replacement must expire at the earlier deadline, got %+v", expired)
+	}
+}
