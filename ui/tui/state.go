@@ -2,7 +2,8 @@
 package tui
 
 import (
-	tea "github.com/charmbracelet/bubbletea"
+	"time"
+
 	"github.com/ostefani/subnetlens/models"
 	"github.com/ostefani/subnetlens/scanner"
 	"github.com/ostefani/subnetlens/scanner/discovery"
@@ -16,13 +17,13 @@ func (m Model) visibleHosts() []*models.Host {
 }
 
 // refreshListing rebuilds the visible set after a sort/filter keypress. The
-// cursor and offset are clamped because filtering can shrink the list under
-// them.
+// offset and cursor are clamped because filtering can shrink the list under
+// the cursor.
 func (m *Model) refreshListing() {
 	m.rebuildVisibleHosts()
-	m.clampSelected()
+	m.clampSelection()
 	m.clampTableOffset()
-	m.ensureSelectedVisible()
+	m.ensureSelectionVisible()
 	m.invalidateTableCache()
 }
 
@@ -71,20 +72,67 @@ func (m *Model) applyHostBatch(hosts []*models.Host) {
 
 	if visibleDirty {
 		m.rebuildVisibleHosts()
-		m.clampSelected()
+		m.clampSelection()
 		m.clampTableOffset()
-		m.ensureSelectedVisible()
+		m.ensureSelectionVisible()
 	}
 	if tableDirty {
 		m.invalidateTableCache()
 	}
+	m.clampDetailOffset()
 }
 
-func (m *Model) scrollTable(delta int) {
+// moveSelection moves the table cursor; the viewport follows the cursor so the
+// selected row stays visible.
+func (m *Model) moveSelection(delta int) {
 	if delta == 0 {
 		return
 	}
-	m.setTableOffset(m.tableOffset + delta)
+	m.setSelection(m.selected + delta)
+}
+
+func (m *Model) setSelection(index int) {
+	visible := m.visibleHosts()
+	if len(visible) == 0 {
+		m.selected = 0
+		return
+	}
+	index = clamp(index, 0, len(visible)-1)
+	if index == m.selected {
+		m.ensureSelectionVisible()
+		return
+	}
+	m.selected = index
+	m.ensureSelectionVisible()
+	m.invalidateTableCache()
+}
+
+func (m *Model) clampSelection() {
+	visible := m.visibleHosts()
+	if len(visible) == 0 {
+		m.selected = 0
+		return
+	}
+	m.selected = clamp(m.selected, 0, len(visible)-1)
+}
+
+// ensureSelectionVisible scrolls the table just enough to keep the cursor in
+// view after cursor moves, listing rebuilds, or resizes.
+func (m *Model) ensureSelectionVisible() {
+	visible := m.visibleHosts()
+	if len(visible) == 0 {
+		return
+	}
+	viewport := m.hostTableViewport(visible)
+	if viewport.rows == 0 {
+		return
+	}
+	switch {
+	case m.selected < viewport.start:
+		m.setTableOffset(m.selected)
+	case m.selected >= viewport.end:
+		m.setTableOffset(m.selected - viewport.rows + 1)
+	}
 }
 
 func (m *Model) setTableOffset(offset int) {
@@ -176,167 +224,134 @@ func (m *Model) rebuildVisibleHosts() {
 	m.visibleCache = m.computeVisibleHosts()
 }
 
-// --- Selection ---
-
-func (m *Model) clampSelected() {
-	if m.selected < 0 {
-		m.selected = 0
-		return
-	}
-	if maxSelected := len(m.visibleHosts()) - 1; m.selected > maxSelected {
-		m.selected = max(0, maxSelected)
-	}
-}
-
-func (m *Model) moveSelection(delta int) {
-	if delta == 0 || len(m.visibleHosts()) == 0 {
-		return
-	}
-	previous := m.selected
-	m.selected += delta
-	m.clampSelected()
-	m.ensureSelectedVisible()
-	if m.selected != previous {
-		m.invalidateTableCache()
-	}
-}
-
-func (m *Model) moveSelectionTo(index int) {
-	if len(m.visibleHosts()) == 0 {
-		return
-	}
-	previous := m.selected
-	m.selected = index
-	m.clampSelected()
-	m.ensureSelectedVisible()
-	if m.selected != previous {
-		m.invalidateTableCache()
-	}
-}
-
-// ensureSelectedVisible scrolls the table just enough to keep the cursor in
-// view after selection moves, listing rebuilds, or window resizes.
-func (m *Model) ensureSelectedVisible() {
-	visibleHosts := m.visibleHosts()
-	if len(visibleHosts) == 0 {
-		return
-	}
-	m.clampSelected()
-	viewport := m.hostTableViewport(visibleHosts)
-	if viewport.rows == 0 {
-		return
-	}
-	switch {
-	case m.selected < viewport.start:
-		m.setTableOffset(m.selected)
-	case m.selected >= viewport.end:
-		m.setTableOffset(m.selected - viewport.rows + 1)
-	}
-}
-
 // --- Detail view ---
 
+// openDetail opens the fullscreen detail view for the selected host. The
+// snapshot is captured for fallback; rendering re-reads the live host so
+// streamed updates keep showing while the detail view is open.
 func (m *Model) openDetail() {
-	visibleHosts := m.visibleHosts()
-	if len(visibleHosts) == 0 {
+	visible := m.visibleHosts()
+	if len(visible) == 0 {
 		return
 	}
-	m.clampSelected()
-	if visibleHosts[m.selected] == nil {
+	m.clampSelection()
+	host := visible[m.selected]
+	if host == nil {
 		return
 	}
 	m.detailOpen = true
-	m.detailIP = visibleHosts[m.selected].IP()
+	m.detailIP = host.IP()
+	m.detailSnapshot = host.Snapshot()
 	m.detailOffset = 0
 }
 
+// closeDetail returns to the table, moving the cursor to the host that was
+// shown so Esc lands back in context.
 func (m *Model) closeDetail() {
-	m.detailOpen = false
-	m.detailOffset = 0
-	visibleHosts := m.visibleHosts()
-	for i, host := range visibleHosts {
-		if host != nil && host.IP() == m.detailIP {
-			m.selected = i
-			break
+	if m.detailIP != "" {
+		for i, host := range m.visibleHosts() {
+			if host != nil && host.IP() == m.detailIP {
+				m.selected = i
+				break
+			}
 		}
 	}
-	m.clampSelected()
-	m.ensureSelectedVisible()
+	m.detailOpen = false
+	m.detailIP = ""
+	m.detailSnapshot = models.HostSnapshot{}
+	m.detailOffset = 0
+	m.ensureSelectionVisible()
 	m.invalidateTableCache()
 }
 
-// detailHost resolves the open detail view against the live listing. The host
-// pointer is looked up on every call so the detail view reflects in-place
-// updates; index/total drive the "host i/n" position hint.
-func (m Model) detailHost() (host *models.Host, index, total int) {
-	visibleHosts := m.visibleHosts()
-	for i, candidate := range visibleHosts {
-		if candidate != nil && candidate.IP() == m.detailIP {
-			return candidate, i, len(visibleHosts)
+// currentDetailSnapshot resolves the live host behind the detail view by IP.
+// It reads the live host on every render; the stored snapshot is only a
+// fallback for states where the lookup cannot succeed.
+func (m Model) currentDetailSnapshot(now time.Time) models.HostSnapshot {
+	if m.detailIP != "" {
+		if idx, ok := m.hostIndex[m.detailIP]; ok && idx >= 0 && idx < len(m.hosts) {
+			if host := m.hosts[idx]; host != nil {
+				return host.SnapshotAt(now)
+			}
 		}
 	}
-	return nil, 0, len(visibleHosts)
+	return m.detailSnapshot
 }
 
-func (m *Model) detailNext(delta int) {
-	_, index, total := m.detailHost()
-	if total == 0 {
+// stepDetail moves the detail view to the neighboring visible host.
+func (m *Model) stepDetail(delta int) {
+	visible := m.visibleHosts()
+	if len(visible) == 0 {
 		return
 	}
-	next := clamp(index+delta, 0, total-1)
-	if host := m.visibleHosts()[next]; host != nil {
-		m.detailIP = host.IP()
+	index := -1
+	for i, host := range visible {
+		if host != nil && host.IP() == m.detailIP {
+			index = i
+			break
+		}
 	}
+	if index < 0 {
+		index = clamp(m.selected, 0, len(visible)-1)
+	} else {
+		index = clamp(index+delta, 0, len(visible)-1)
+	}
+	host := visible[index]
+	if host == nil {
+		return
+	}
+	m.selected = index
+	m.detailIP = host.IP()
+	m.detailSnapshot = host.Snapshot()
 	m.detailOffset = 0
+	m.ensureSelectionVisible()
+	m.invalidateTableCache()
 }
 
 func (m *Model) scrollDetail(delta int) {
 	if delta == 0 {
 		return
 	}
-	m.detailOffset = clamp(m.detailOffset+delta, 0, m.maxDetailOffset())
+	m.setDetailOffset(m.detailOffset + delta)
+}
+
+func (m *Model) setDetailOffset(offset int) {
+	m.detailOffset = offset
+	m.clampDetailOffset()
+}
+
+func (m *Model) clampDetailOffset() {
+	if !m.detailOpen {
+		m.detailOffset = 0
+		return
+	}
+	if m.detailOffset < 0 {
+		m.detailOffset = 0
+		return
+	}
+	if maxOffset := m.maxDetailOffset(); m.detailOffset > maxOffset {
+		m.detailOffset = maxOffset
+	}
 }
 
 func (m Model) maxDetailOffset() int {
-	host, _, _ := m.detailHost()
-	if host == nil {
+	if !m.detailOpen {
 		return 0
 	}
-	rows := m.detailRows(m.viewLayout())
-	maxOffset := len(m.detailLines(host)) - rows
-	return max(0, maxOffset)
+	rows := m.detailViewportRows()
+	if rows <= 0 {
+		return 0
+	}
+	maxOffset := len(m.detailContentLines()) - rows
+	if maxOffset < 0 {
+		return 0
+	}
+	return maxOffset
 }
 
 func (m Model) detailPageStep() int {
-	rows := m.detailRows(m.viewLayout())
-	if rows <= 1 {
-		return 1
+	if rows := m.detailViewportRows(); rows > 1 {
+		return rows - 1
 	}
-	return rows - 1
-}
-
-func (m Model) updateDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	switch msg.String() {
-	case "q", "ctrl+c":
-		return m, tea.Quit
-	case "esc":
-		m.closeDetail()
-	case "n":
-		m.detailNext(1)
-	case "p":
-		m.detailNext(-1)
-	case "up", "k":
-		m.scrollDetail(-1)
-	case "down", "j":
-		m.scrollDetail(1)
-	case "pgup", "b":
-		m.scrollDetail(-m.detailPageStep())
-	case "pgdown", " ":
-		m.scrollDetail(m.detailPageStep())
-	case "home", "g":
-		m.detailOffset = 0
-	case "end", "G":
-		m.detailOffset = m.maxDetailOffset()
-	}
-	return m, nil
+	return 1
 }
