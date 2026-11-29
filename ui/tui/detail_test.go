@@ -2,12 +2,15 @@
 package tui
 
 import (
+	"io"
 	"strings"
 	"testing"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 	"github.com/ostefani/subnetlens/models"
 )
 
@@ -283,7 +286,7 @@ func TestWrapTextWrapsWordsAndBreaksSpacelessNames(t *testing.T) {
 func TestDetailRefreshExpiresEvidenceAfterScanCompletion(t *testing.T) {
 	host := models.NewHost("192.168.1.44")
 	now := time.Now()
-	host.ObserveLiveness(true, false, models.HostSourceMDNS, now, now.Add(750*time.Millisecond))
+	host.ObserveLiveness(true, false, models.HostSourceMDNS, now, now.Add(time.Hour))
 	m := Model{hostIndex: make(map[string]int), windowWidth: 120, windowHeight: 32}
 	m.applyHostBatch([]*models.Host{host})
 	updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
@@ -294,8 +297,10 @@ func TestDetailRefreshExpiresEvidenceAfterScanCompletion(t *testing.T) {
 	updated, _ = m.Update(scanDoneMsg{result: &models.ScanResult{Hosts: []*models.Host{host}}})
 	m = updated.(Model)
 	m.detailOffset = 1000
-	// Execute the scheduled command: no host/progress messages arrive after this.
-	updated, next := m.Update(cmd())
+	// Supply expired evidence and deliver the timer message directly, without
+	// sleeping or changing the production clock/refresh interval.
+	host.ObserveLiveness(true, false, models.HostSourceMDNS, now.Add(-2*time.Hour), now.Add(-time.Hour))
+	updated, next := m.Update(detailRefreshMsg{})
 	m = updated.(Model)
 	if next == nil {
 		t.Fatal("detail refresh must continue after scan completion")
@@ -305,7 +310,7 @@ func TestDetailRefreshExpiresEvidenceAfterScanCompletion(t *testing.T) {
 	}
 	m.setDetailOffset(0)
 	view := ansi.Strip(m.View())
-	if !strings.Contains(view, "not alive") || strings.Contains(view, "mdns: strong") {
+	if !strings.Contains(view, "no recent liveness evidence") || strings.Contains(view, "mdns: strong") {
 		t.Fatalf("expected expired evidence and aggregate status to refresh, got:\n%s", view)
 	}
 }
@@ -354,13 +359,13 @@ func TestDetailWrapsAllRowsBeforePagination(t *testing.T) {
 				t.Fatalf("row occupies %d cells at width %d: %q", got, width, line)
 			}
 		}
-		if !strings.Contains(ansi.Strip(strings.Join(lines, "")), service) {
+		if !strings.Contains(strings.Join(strings.Fields(ansi.Strip(strings.Join(lines, ""))), ""), service) {
 			t.Fatalf("service must remain complete at width %d", width)
 		}
 	}
 	m := openDetailTestModel(t, host)
 	m.windowWidth, m.windowHeight = 42, 200
-	if !strings.Contains(ansi.Strip(m.View()), "TAILMARKER") {
+	if !strings.Contains(strings.Join(strings.Fields(ansi.Strip(m.View())), ""), service) {
 		t.Fatal("service suffix must remain visible in the rendered detail")
 	}
 }
@@ -374,16 +379,79 @@ func TestDetailShowsClosedFilteredCountsWithoutOpenPorts(t *testing.T) {
 		{"closed", []models.Port{{Number: 22, State: models.PortClosed}}, "+1 closed not shown"},
 		{"filtered", []models.Port{{Number: 443, State: models.PortFiltered}}, "+1 filtered not shown"},
 		{"mixed", []models.Port{{Number: 22, State: models.PortClosed}, {Number: 443, State: models.PortFiltered}}, "+1 closed, +1 filtered not shown"},
-		{"unscanned", nil, ""},
+		{"no results", nil, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			snapshot := models.HostSnapshot{Ports: tc.ports}
 			view := ansi.Strip(strings.Join(detailLinesForSnapshot(snapshot, 80), "\n"))
-			if !strings.Contains(view, "No open ports detected.") || !strings.Contains(view, tc.want) {
-				t.Fatalf("expected no-open-ports message and %q, got:\n%s", tc.want, view)
+			message := "No open ports detected."
+			if len(tc.ports) == 0 {
+				message = "No port results available."
+			}
+			if !strings.Contains(view, message) || !strings.Contains(view, tc.want) {
+				t.Fatalf("expected port-results message and %q, got:\n%s", tc.want, view)
 			}
 			if tc.want == "" && strings.Contains(view, "not shown") {
-				t.Fatal("unscanned host must not show a hidden-port summary")
+				t.Fatal("host without port results must not show a hidden-port summary")
+			}
+		})
+	}
+}
+
+func TestDetailWrappedRowsHaveIndependentStyles(t *testing.T) {
+	renderer := lipgloss.NewRenderer(io.Discard)
+	renderer.SetColorProfile(termenv.TrueColor)
+	style := renderer.NewStyle().Foreground(lipgloss.Color("#22c1ca"))
+	sample := style.Render("X")
+	index := strings.Index(sample, "X")
+	prefix, reset := sample[:index], sample[index+1:]
+	if prefix == "" || reset != "\x1b[0m" {
+		t.Fatalf("expected forced SGR style and reset, got %q", sample)
+	}
+	for _, tc := range []struct {
+		name   string
+		lines  []string
+		indent int
+	}{
+		{"text", renderWrappedText(strings.Repeat("evidence", 10), 20, style), 0},
+		{"port", renderWrappedFieldWithStyles("  443/tcp  ", strings.Repeat("service", 10), 20, style, style), 11},
+		{"narrow field", renderWrappedFieldWithStyles("Hostname: ", strings.Repeat("name", 10), 8, style, style), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if len(tc.lines) < 3 {
+				t.Fatal("expected several scrollable rows")
+			}
+			// Begin in a continuation row, as the viewport does when scrolled.
+			for _, line := range tc.lines[1:] {
+				if !strings.HasPrefix(strings.TrimLeft(line, " "), prefix) || !strings.HasSuffix(line, reset) {
+					t.Fatalf("row lacks independent SGR state: %q", line)
+				}
+				if tc.indent > 0 && !strings.HasPrefix(line, strings.Repeat(" ", tc.indent)) {
+					t.Fatalf("continuation lost hanging indent: %q", line)
+				}
+			}
+		})
+	}
+}
+
+func TestWrapTextGraphemesAndHyphens(t *testing.T) {
+	for _, tc := range []struct {
+		name, value string
+		width       int
+		want        []string
+	}{
+		{"ZWJ emoji", "👩‍💻👩‍💻", 2, []string{"👩‍💻", "👩‍💻"}},
+		{"combining marks", "e\u0301e\u0301", 1, []string{"e\u0301", "e\u0301"}},
+		{"oversized grapheme", "打印", 1, []string{"打", "印"}},
+		{"hostname hyphens", "living-room-tv.local", 10, []string{"living-", "room-", "tv.local"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := wrapText(tc.value, tc.width)
+			if strings.Join(got, "|") != strings.Join(tc.want, "|") {
+				t.Fatalf("expected %q, got %q", tc.want, got)
+			}
+			if strings.Join(got, "") != tc.value {
+				t.Fatal("wrapping changed the value")
 			}
 		})
 	}
